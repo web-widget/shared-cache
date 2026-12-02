@@ -114,10 +114,13 @@ export async function resolveWithCache(
   origin: CacheOriginHandler,
   options: CacheResolveOptions = {}
 ): Promise<Response> {
+  // Keep the abort signal off request.sharedCache so timeout signals do not retain request context.
+  const { signal: outerSignal, ...requestOptions } = options;
+
   const sharedCacheOptions = (request.sharedCache = {
     ignoreRequestCacheControl: true,
     ignoreVary: false,
-    ...options,
+    ...requestOptions,
     ...request.sharedCache,
   });
 
@@ -127,7 +130,6 @@ export async function resolveWithCache(
 
   const cacheControlOverride = sharedCacheOptions.cacheControlOverride;
   const varyOverride = sharedCacheOptions.varyOverride;
-  const outerSignal = options.signal;
 
   // Origin fetcher used by cache.match during revalidation and stale-while-revalidate.
   const revalidateFetch = async (
@@ -138,7 +140,7 @@ export async function resolveWithCache(
     const response = await invokeOrigin(origin, revalidationRequest, {
       phase: 'revalidate',
       // NOTE: Propagate the outer abort signal so middleware can terminate revalidation.
-      signal: revalidationRequest.signal ?? outerSignal,
+      signal: outerSignal ?? revalidationRequest.signal,
       revalidationRequest,
     });
     return applyResponseHeaderOverrides(
