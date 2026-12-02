@@ -242,11 +242,13 @@ describe('resolveWithCache', () => {
     expect(response.headers.get('x-cache-key')).toBe('http://localhost/');
   });
 
-  it('should serve stale content when revalidation aborts via outer signal', async () => {
+  it('should serve stale content when revalidation aborts via pre-aborted outer signal', async () => {
     const controller = new AbortController();
+    let revalidateCalls = 0;
     const origin: CacheOriginHandler = (_request, context) => {
       if (context.phase === 'revalidate') {
-        return new Response('should-not-be-used', { status: 500 });
+        revalidateCalls += 1;
+        return new Response('should-not-be-used', { status: 200 });
       }
       return new Response('stale-body', {
         headers: { 'cache-control': 'max-age=1, stale-if-error=60' },
@@ -262,8 +264,61 @@ describe('resolveWithCache', () => {
       signal: controller.signal,
     });
 
+    expect(revalidateCalls).toBe(0);
     expect(response.headers.get('x-cache-status')).toBe(STALE);
     expect(await response.text()).toBe('stale-body');
+  });
+
+  it('should abort in-flight revalidation via outer signal and serve stale content', async () => {
+    const controller = new AbortController();
+    let revalidationSignal: AbortSignal | undefined;
+    let resolveInFlight: ((response: Response) => void) | undefined;
+    const origin: CacheOriginHandler = (_request, context) => {
+      if (context.phase === 'revalidate') {
+        revalidationSignal = context.signal;
+        return new Promise((resolve) => {
+          resolveInFlight = resolve;
+          controller.abort(new Error('revalidate timed out'));
+        });
+      }
+      return new Response('stale-body', {
+        headers: { 'cache-control': 'max-age=1, stale-if-error=60' },
+      });
+    };
+
+    await resolveWithCache(cache, createRequest(), origin);
+    await timeout(1100);
+
+    const response = await resolveWithCache(cache, createRequest(), origin, {
+      signal: controller.signal,
+    });
+    resolveInFlight?.(new Response('late-fresh-body'));
+
+    expect(revalidationSignal).toBe(controller.signal);
+    expect(response.headers.get('x-cache-status')).toBe(STALE);
+    expect(await response.text()).toBe('stale-body');
+  });
+
+  it('should pass the outer signal to origin without persisting it on request.sharedCache', async () => {
+    const request = createRequest();
+    const controller = new AbortController();
+    let observedSignal: AbortSignal | undefined;
+    const origin: CacheOriginHandler = (_request, context) => {
+      observedSignal = context.signal;
+      return new Response('ok', {
+        headers: { 'cache-control': 'max-age=60' },
+      });
+    };
+
+    const response = await resolveWithCache(cache, request, origin, {
+      signal: controller.signal,
+      ignoreVary: true,
+    });
+
+    expect(await response.text()).toBe('ok');
+    expect(observedSignal).toBe(controller.signal);
+    expect(request.sharedCache).toMatchObject({ ignoreVary: true });
+    expect(request.sharedCache).not.toHaveProperty('signal');
   });
 });
 
